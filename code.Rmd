@@ -1,0 +1,525 @@
+---
+title: "new"
+author: "S20385"
+date: "2026-04-15"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+set.seed(385)
+```
+
+```{r}
+library(tidyverse)
+
+data<-read.csv("world_development_indicators.csv")
+```
+```{r}
+head(data)
+```
+```{r}
+data <- data %>%
+  filter(SEX == "_T", AGE == "_T")
+```
+
+```{r}
+head(data)
+```
+```{r}
+colnames(data)
+```
+
+```{r}
+unique(data$INDICATOR)[1:50]
+```
+```{r}
+data %>%
+  filter(grepl("GDP", INDICATOR_LABEL, ignore.case = TRUE)) %>% 
+  dplyr::select(INDICATOR, INDICATOR_LABEL) %>% 
+  distinct() %>%
+  head(20)
+```
+
+
+```{r}
+selected_indicators <- c(
+  # Economic / Financial
+  "WB_WDI_BM_KLT_DINV_WD_GD_ZS",
+  "WB_WDI_BN_CAB_XOKA_GD_ZS",
+  "WB_WDI_BX_KLT_DINV_WD_GD_ZS",
+  "WB_WDI_FD_AST_PRVT_GD_ZS",
+  "WB_WDI_BG_GSR_NFSV_GD_ZS",
+  
+  # Environment / Energy
+  "WB_WDI_EG_EGY_PRIM_PP_KD",
+  "WB_WDI_EN_GHG_CO2_RT_GDP_KD",
+  
+  # Education / Human capital
+  "WB_WDI_SE_ADT_LITR_ZS",
+  
+  # Social / Development proxy
+  "WB_WDI_BX_TRF_PWKR_DT_GD_ZS"
+) 
+
+```
+
+```{r}
+data_filtered <- data %>%
+  filter(INDICATOR %in% selected_indicators)
+```
+
+```{r}
+head(data_filtered)
+```
+```{r}
+unique(data_filtered$INDICATOR)
+```
+```{r}
+target_years <- c("X2017", "X2018", "X2019", "X2020", "X2021")
+
+data_long <- data_filtered %>%
+  dplyr::select(REF_AREA_LABEL, INDICATOR, all_of(target_years)) %>% 
+  pivot_longer(
+    cols = starts_with("X"), 
+    names_to = "Year", 
+    values_to = "Value"
+  )
+```
+
+```{r}
+head(data_long)
+```
+
+```{r}
+# 2. Pivot to Wide (Multivariate Format)
+data_wide <- data_long %>%
+  pivot_wider(names_from = INDICATOR, values_from = Value) %>%
+  filter(!is.na(REF_AREA_LABEL)) # Remove null regions
+```
+
+```{r}
+head(data_wide)
+```
+### Handle Missing Data (KNN Imputation)
+
+```{r}
+library(mice)
+
+imputed_data <- mice(data_wide, m=1, method='rf') 
+df_final <- complete(imputed_data)
+
+# Remove non-numeric columns for analysis but keep for labeling
+analysis_data <- df_final %>% dplyr::select(-REF_AREA_LABEL, -Year)
+```
+```{r}
+library(dplyr)
+
+analysis_data <- analysis_data %>%
+  rename(
+    Services_Trade = WB_WDI_BG_GSR_NFSV_GD_ZS,      
+    FDI_Outflows   = WB_WDI_BM_KLT_DINV_WD_GD_ZS,   
+    Current_Acc    = WB_WDI_BN_CAB_XOKA_GD_ZS,      
+    FDI_Inflows    = WB_WDI_BX_KLT_DINV_WD_GD_ZS,   
+    Remittances    = WB_WDI_BX_TRF_PWKR_DT_GD_ZS,   
+    Energy_Use     = WB_WDI_EG_EGY_PRIM_PP_KD,      
+    CO2_Intensity  = WB_WDI_EN_GHG_CO2_RT_GDP_KD,   
+    Private_Credit = WB_WDI_FD_AST_PRVT_GD_ZS,      
+    Literacy_Rate  = WB_WDI_SE_ADT_LITR_ZS          
+  )
+
+colnames(analysis_data)
+```
+
+```{r}
+df_scaled <- apply(analysis_data, 2, scale)
+head(df_scaled)
+```
+
+
+### Checking outliears
+
+Calculate Mahalanobis Distance to find multivariate outliers
+
+```{r}
+# Multivariate Outlier Detection using Mahalanobis Distance
+m_dist <- mahalanobis(df_scaled, colMeans(df_scaled), cov(df_scaled))
+threshold <- qchisq(0.999, df = ncol(df_scaled))
+outlier_indices <- which(m_dist > threshold)
+
+# Identify outlier countries for transparency
+outlier_countries <- df_final$REF_AREA_LABEL[outlier_indices]
+print(paste("Number of multivariate outliers:", length(outlier_indices)))
+print("Outlier Countries identified:")
+print(unique(outlier_countries))
+```
+48 outliers means 10% of outliers from whole dataset.So We retain the outliers but use robust methods (Spearman) 
+to minimize their influence, rather than discarding 10% of the sample.
+
+# Principle Component Analysis
+
+### Calculate mean and variance
+```{r}
+apply(analysis_data, 2, mean)
+```
+```{r}
+apply(analysis_data, 2, var)
+
+```
+
+### Correlation matrix
+```{r}
+res_cor <- cor(analysis_data, method = "spearman")
+res_cor
+```
+### Standardizing variables
+```{r}
+df_scaled <- apply(analysis_data, 2, scale)
+head(df_scaled)
+```
+
+
+### Bartlett’s test
+For check whether the variables are correlated enough for PCA
+
+H0:Variables are not correlated
+Ha:Variables are correlated
+```{r}
+library(psych)
+cortest.bartlett(res_cor, n = nrow(df_scaled))
+```
+Here p-value<0.005(also p<0.001)
+we reject null hypothesis.So we can conclude that the variables are sufficiently correlated and therefore PCA is appropriate for the data set at 5% significance level also 1% significance level.
+
+### KMO test
+
+```{r}
+KMO(cor(df_scaled))
+```
+Here KMO > 0.6.So we can conclude that the Data is adequate for factoring.
+
+### Calculate eign values and eign vectors
+```{r}
+analysis.cov <- cov(df_scaled)
+analysis.eigen <- eigen(analysis.cov)
+analysis.eigen
+```
+```{r}
+analysis.load <- analysis.eigen$vectors
+analysis.load <- analysis.load
+
+row.names(analysis.load)<- c("Services_Trade","FDI_Outflows","Current_Acc"  ,"FDI_Inflows","Remittances","Energy_Use"    
+,"CO2_Intensity","Private_Credit","Literacy_Rate")
+colnames(analysis.load) <- c("PC1", "PC2","PC3", "PC4", "PC5", "PC6", "PC7", "PC8","PC9"
+)
+analysis.load
+```
+the first 4 components have eignvalues>1. so 4 components are retain.
+
+### PC scores
+```{r}
+# Calculate Principal Components scores
+PC1 <- as.matrix(df_scaled) %*% analysis.load[,1]
+PC2 <- as.matrix(df_scaled) %*% analysis.load[,2]
+PC3 <- as.matrix(df_scaled) %*% analysis.load[,3]
+PC4 <- as.matrix(df_scaled) %*% analysis.load[,4]
+# Create data frame with Principal Components scores
+PC <- data.frame(State = df_final$REF_AREA_LABEL, PC1, PC2, PC3, PC4)
+head(PC)
+```
+
+### The proportion of variance explained (PVE)
+```{r}
+PVE <- analysis.eigen$values / sum(analysis.eigen$values)
+round(PVE, 3)
+
+sum(analysis.eigen$values)
+
+sum(PVE)
+```
+The first principal component in our example therefore explains 24.6% of the variability, and the second
+principal component explains 16.5%.
+
+### Execute PCA with scaling
+```{r}
+pca_result<- prcomp(df_scaled,scale= TRUE)
+pca_result
+```
+
+### View eignvalues
+```{r}
+library(factoextra)
+eign_val<-get_eigenvalue(pca_result)
+print(eign_val)
+```
+First 4 components have eign values>1.So those 4 components are retain.
+
+### Standard deviation of each principal component
+```{r}
+pca_result$sdev
+```
+```{r}
+#variance explained by each principal component
+VE <- pca_result$sdev^2
+VE
+```
+
+### Scree plot
+```{r}
+fviz_eig(pca_result, addlabels = TRUE, ylim = c(0, 50)) +
+  labs(title = "Scree Plot of Global Development Indicators")
+```
+
+The scree plot indicated that the first principal component explained 24.6% of total variance, while the second explained 16.5% ,thired explained 13.9% ,fourth explained 11% and fifth explained 10.1%.Together, the first 4 components accounted for 76.1% of the variability in the dataset. Based on the elbow criterion, the first 4 principal components were retained for interpretation.
+
+### The Variable Correlation Circle
+
+Positive correlated variables point to the same side of the plot. Negative correlated variables point to
+opposite sides of the graph.
+
+```{r}
+fviz_pca_var(pca_result,axes = c(1, 2),
+             col.var = "contrib", 
+             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"),
+             repel = TRUE) +
+  labs(title = "Variables - PCA Correlation Circle(PC1 vs PC2)")
+```
+
+```{r}
+fviz_pca_var(pca_result,axes = c(3, 4),
+             col.var = "contrib", 
+             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"),
+             repel = TRUE) +
+  labs(title = "Variables - PCA Correlation Circle(PC3 vs PC4)")
+```
+PC1 & PC2 usually represent broad economic scale and health.
+
+PC3 & PC4 in development data often capture "shocks" or specific niches like Remittances or Services Trade.
+
+### The biplot
+```{r}
+fviz_pca_biplot(pca_result, 
+                repel = TRUE,
+                col.var = "#2E9FDF", 
+                col.ind = "#696969") +
+  theme_minimal()
+```
+
+### Quality of representation
+represent the quality of the variables
+```{r}
+var <- get_pca_var(pca_result)
+head(var$cos2, 9)
+```
+```{r}
+library("corrplot")
+
+corrplot(var$cos2, is.corr=FALSE,main="Importance of Variables to Each Component", 
+         mar=c(0,0,1,0))
+```
+
+# Factor Analysis
+
+### Determine the number of factors
+```{r}
+library(psych)
+
+fa.parallel(df_scaled, n.obs=nrow(df_scaled),fa="fa",n.iter = 100, main="Parallel Analysis Scree Plot")
+```
+
+by the plot the blue line stays above the red line for exactly 4 factors. so we can conclude that 4 factors should be extracted.
+
+### Executing factor analysis with Varimax Rotation
+```{r}
+library(psych)
+
+fa_result <- fa(df_scaled, nfactors = 4, rotate = "varimax", fm = "pa")
+
+print(fa_result)
+```
+Factor1(PA1)
+key loadings of the factor 1 are FDI_Outflows and FDI_Inflows.So this factor represent the connectivity of a country is to global capital market.If the scores are high ,the country is a major player in international finance and business.
+
+Factor2(PA3)
+Key loadings of the factor 2 are CO2_Intensity and Energy_Use.So this can get as a measure of environment cost.High scores mean the country uses lot of energy and create lot of polution to run its economy.
+
+Factor3(PA4)
+Key loadings of the factor 3 are Literacy_Rate and Private_Credit.So this factor captures Social matuarity.If the people are more educated,the banking and credit systems tend to be stronger.
+
+Factor4(PA2)
+Key loading of the factor 4 is Remittances.But it contain a negative number so it indicates that a trade-off.That means Countries with higher internal financial stability tend tend to rely less on remittances.
+
+### Factor loading tables
+```{r}
+# We use a cutoff of 0.3 to suppress 'noise'
+print(fa_result$loadings, cutoff = 0.3, sort = TRUE)
+```
+From this factor loading table ,we can see that the variables FDI_Outflows,FDI_Inflows and Services_Trade are mainly load on factor1.CO2_Intensity and Energy_Use variables are load on Factor2.While Private_Credit and Literacy_Rate are load on factor3.Also Remittances is mainly load on factor4.
+
+SS loadings are indicate the weight of each factor.so Factor1(PA2) is the most influantial factor while factor4(PA4) is the least.
+Also we can see that the Factor1 explain 13.9% of the variance.
+Cumulative variance shows that by using those 4 factors we can explain 41.8% of the total differences between all countries.
+
+```{r}
+#Path diagram
+fa.diagram(fa_result, main = "Latent Structure of Global Development")
+```
+
+### Analysis of factor scores
+```{r}
+fa_scores <- as.data.frame(fa_result$scores)
+
+colnames(fa_scores) <- c("Econ_Growth", "Energy_Env", "Human_Cap", "Trade_Bal")
+
+fa_final <- cbind(Country = df_final$REF_AREA_LABEL, fa_scores)
+fa_final
+```
+
+### Plotting Human Capital vs. Environmental Impact
+```{r}
+library(ggplot2)
+
+ggplot(fa_final, aes(x = Human_Cap, y = Energy_Env, color = Econ_Growth)) +
+  geom_point(alpha = 0.6) +
+  scale_color_gradient(low = "blue", high = "red") +
+  geom_text(aes(label = Country), check_overlap = TRUE, size = 2.5, vjust = 1.5) +
+  theme_minimal() +
+  labs(title = "Human Capital vs. Environmental Impact",
+       subtitle = "Colored by Economic Growth Factor",
+       x = "Human Capital (Social Maturity)",
+       y = "Energy & Environmental Footprint")
+```
+
+# Linear Discriminant Analysis
+
+### For predict the Development Tier
+First need to split the countries into "High Development" and "Low Development" based on the Median of your Human_Cap factor score.
+
+### Create the target categories
+```{r}
+library(MASS)
+library(tidyverse)
+
+lda_data <- fa_final %>%
+  mutate(Dev_Tier = ifelse(Human_Cap > median(Human_Cap), "High_Dev", "Low_Dev")) %>%
+  mutate(Dev_Tier = as.factor(Dev_Tier))
+```
+
+```{r}
+head(lda_data)
+```
+
+### Check the distribution
+```{r}
+table(lda_data$Dev_Tier)
+```
+### Fit the LDA model
+```{r}
+lda_model <- lda(Dev_Tier ~ Econ_Growth + Energy_Env + Trade_Bal, data = lda_data)
+```
+
+```{r}
+print(lda_model)
+```
+The classification results are nearly balanced.So can conclude the median split that used is worked correctly.
+Also the results indicate that Trade_Bal has the highest coefficient.This means Trade_Bal is the most powerful predictor of whether a country belongs to the High or Low Development tier.
+
+### Predict and check accuracy
+```{r}
+lda_pred <- predict(lda_model)
+conf_matrix <- table(Actual = lda_data$Dev_Tier, Predicted = lda_pred$class)
+
+print(conf_matrix)
+accuracy <- sum(diag(conf_matrix)) / sum(conf_matrix)
+print(paste0("Classification Accuracy: ", round(accuracy * 100, 2), "%"))
+```
+An overall classification accuracy achieved by the Linear Discriminant Analysis is 56.76%.
+But the model is particularly effective for identify high Development observations.Because sensitivity=80.5%.
+
+```{r}
+lda_model_cv <- lda(Dev_Tier ~ Econ_Growth + Energy_Env + Trade_Bal, 
+                    data = lda_data, CV = TRUE)
+
+conf_matrix_cv <- table(Actual = lda_data$Dev_Tier, Predicted = lda_model_cv$class)
+cv_accuracy <- sum(diag(conf_matrix_cv)) / sum(conf_matrix_cv)
+print(paste0("Cross-Validated Accuracy: ", round(cv_accuracy * 100, 2), "%"))
+```
+
+### Visualize the discriminant score
+
+Since we only have 2 groups, we only get 1 Linear Discriminant (LD1).
+
+```{r}
+lda_plot_df <- data.frame(LD1 = lda_pred$x[,1], Dev_Tier = lda_data$Dev_Tier)
+
+ggplot(lda_plot_df, aes(x = LD1, fill = Dev_Tier)) +
+  geom_density(alpha = 0.5) +
+  theme_minimal() +
+  labs(title = "LDA: Separation of Development Tiers",
+       x = "Linear Discriminant 1",
+       y = "Density")
+```
+
+# Structural Equation Modeling (SEM)
+
+### Define the model structure based on EFA loadings
+```{r}
+library(lavaan)
+
+development_model <- '
+  # Measurement Model
+  Global_Capital =~ FDI_Outflows + FDI_Inflows + Services_Trade
+  Energy_Impact  =~ CO2_Intensity + Energy_Use
+  Human_Capital  =~ Literacy_Rate + Private_Credit
+
+  # Structural Model (Path part)
+  Human_Capital ~ Global_Capital
+  Energy_Impact ~ Human_Capital + Global_Capital
+  '
+```
+
+### Fit the model
+```{r}
+fit <- sem(development_model, data = as.data.frame(df_scaled))
+```
+
+### Summarize results
+```{r}
+summary(fit, standardized = TRUE, fit.measures = TRUE)
+```
+CFI>0.90 .so there is a good fit.TLC is slightly below the preffered threshold 0.90.it suggest that the model is bit strained because of development data is inherently messsy.
+RMSEA is 0.085 is acceptable forglobal indicators.
+SRMR=0.063 is excellent,because the average error in the model is low.
+
+Latent Variables (The Measurement Model):
+
+Global_Capital is Driven mostly by FDI_Outflows (1.00) and FDI_Inflows (0.674).
+Energy_Impact Strongest loading on Energy_Use (1.04)
+and the Human_Capital Strongest loading is Private_Credit (1.736)
+
+Casual Relationships: 
+
+Capital to Social Growth: Global capital integration significantly predicts higher human capital (p = 0.001<0.05).
+Sustainable Development: Higher human capital is significantly associated with a lower energy impact (p = 0.003<0.05), suggesting that education and credit depth lead to more efficient energy use.
+
+### Visualize the SEM
+
+```{r}
+library(semPlot)
+
+# Generate the Path Diagram
+semPaths(fit, whatLabels = "std", # Shows standardized coefficients on the arrows
+         layout = "tree",    # Organizes latent variables at the top
+         edge.label.cex = 1, # Size of the numbers on arrows
+         curvePivot = TRUE, 
+         fade = FALSE, 
+         style = "lisrel")
+```
+
+
+
